@@ -36,5 +36,14 @@
       "zh": "用已登录 Wabi 客户端的刷新令牌接入 wabi.ai：把 Wabi 助手作为一个 OpenAI 兼容模型（wabi/wabi）提供给 magpie。",
       "en": "Signs in with the refresh token from a signed-in Wabi client and serves the Wabi assistant as an OpenAI-compatible model (wabi/wabi) in magpie."
     }
+  },
+  "author": "lyrnoxfan",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lyrnoxfan/magpie-wabi.git"
+  },
+  "homepage": "https://github.com/lyrnoxfan/magpie-wabi#readme",
+  "bugs": {
+    "url": "https://github.com/lyrnoxfan/magpie-wabi/issues"
   }
 }
