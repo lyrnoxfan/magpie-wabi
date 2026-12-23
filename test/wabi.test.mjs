@@ -83,3 +83,49 @@ test("wabiChatFetch returns OpenAI-compatible non-streaming output", async () =>
     globalThis.fetch = old
   }
 })
+
+test("parseToolCalls reads Wabi's emulated JSON and ignores unknown tools", async () => {
+  const { parseToolCalls } = await import("../wabi.mjs")
+  const tools = [{ type: "function", function: { name: "read_file" } }]
+  assert.deepEqual(parseToolCalls('```json\n{"tool_calls":[{"name":"read_file","arguments":{"path":"a.txt"}}]}\n```', tools), [
+    { name: "read_file", arguments: '{"path":"a.txt"}' },
+  ])
+  assert.equal(parseToolCalls('{"tool_calls":[{"name":"other","arguments":{}}]}', tools), null)
+  assert.equal(parseToolCalls("plain answer", tools), null)
+})
+
+test("wabiChatFetch reuses one Wabi thread for a session and returns tool_calls", async () => {
+  const requests = []
+  const fakeFetch = async (url, init = {}) => {
+    const u = String(url)
+    if (u.startsWith("https://securetoken.googleapis.com")) return Response.json({ id_token: "id", user_id: "uid", expires_in: 3600 })
+    const path = new URL(u).pathname + new URL(u).search
+    requests.push({ path, method: init.method, body: init.body ? JSON.parse(init.body) : null })
+    if (path === "/api/v1/threads" && init.method === "POST") return Response.json({ thread: { id: "thread-tools" } }, { status: 201 })
+    if (path === "/api/v1/threads/thread-tools/messages" && init.method === "POST") return Response.json({ turn_id: "turn-tools" }, { status: 201 })
+    if (path.startsWith("/api/v1/threads/thread-tools/messages?")) return Response.json({ items: [
+      { role: "assistant", status: "completed", turn_id: "turn-tools", client_id: "sabi-agent-message:turn-tools:call-1", blocks: [{ type: "text", text: '{"tool_calls":[{"name":"read_file","arguments":{"path":"README.md"}}]}' }] },
+      { role: "assistant", status: "completed", turn_id: "turn-tools", client_id: "sabi-agent-reply:turn-tools", blocks: [] },
+    ] })
+    if (path === "/api/v1/threads/thread-tools") return new Response(null, { status: 204 })
+    return Response.json({})
+  }
+  const fetcher = wabiChatFetch(async () => ({ type: "api", key: "refresh-token-test-12345678901234567890", metadata: {} }), { timeoutMs: 5000, fetchImpl: fakeFetch })
+  const tools = [{ type: "function", function: { name: "read_file", description: "read", parameters: { type: "object", properties: { path: { type: "string" } } } } }]
+  const headers = { "content-type": "application/json", "x-magpie-session": "session-tools" }
+  const messages = [{ role: "system", content: "Be brief" }, { role: "user", content: "Read README.md" }]
+  const first = await fetcher("https://wabi.invalid/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: "wabi", tools, messages }) })
+  const firstJson = await first.json()
+  assert.equal(firstJson.choices[0].finish_reason, "tool_calls")
+  assert.equal(firstJson.choices[0].message.tool_calls[0].function.name, "read_file")
+  assert.equal(requests.filter((r) => r.path === "/api/v1/threads").length, 1)
+  // The second call must not create another thread and must send only the tool result.
+  const secondMessages = [...messages, { role: "assistant", content: null, tool_calls: firstJson.choices[0].message.tool_calls }, { role: "tool", tool_call_id: "x", content: "README contents" }]
+  const second = await fetcher("https://wabi.invalid/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: "wabi", tools, messages: secondMessages }) })
+  assert.equal(second.status, 200)
+  assert.equal(requests.filter((r) => r.path === "/api/v1/threads").length, 1)
+  const sent = requests.filter((r) => r.path === "/api/v1/threads/thread-tools/messages" && r.method === "POST")
+  assert.equal(sent.length, 2)
+  assert.match(sent[1].body.blocks[0].text, /README contents/)
+  assert.doesNotMatch(sent[1].body.blocks[0].text, /Be brief/)
+})

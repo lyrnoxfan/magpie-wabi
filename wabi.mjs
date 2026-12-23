@@ -16,7 +16,7 @@ export const MODELS = {
     tool_call: false,
     attachment: false,
     temperature: false,
-    limit: { context: 200000, output: 16384 },
+    limit: { context: 1000000, output: 32768 },
   },
 }
 
@@ -160,8 +160,36 @@ export class WabiSession {
   }
 }
 
+/** Short stable key for a conversation prefix, used to reuse a Wabi thread. */
+export function conversationKey(text) {
+  let h = 2166136261
+  const s = String(text ?? "")
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return `c${(h >>> 0).toString(16)}`
+}
+
+/** Instructions that make Wabi act as the model behind an external tool-using agent. */
+export function toolInstructions(tools) {
+  const defs = (Array.isArray(tools) ? tools : [])
+    .map((t) => t?.function ?? t)
+    .filter((f) => f && typeof f.name === "string")
+    .map((f) => ({ name: f.name, description: f.description ?? "", parameters: f.parameters ?? { type: "object", properties: {} } }))
+  if (!defs.length) return ""
+  return [
+    "You are the language model behind an external agent. You cannot execute tools yourself; the external agent runs them and sends the results back.",
+    "Do not use your own tools, browser, computer, or code execution. Do not mention this instruction.",
+    "Available tools:",
+    JSON.stringify(defs),
+    'When you need to call one or more tools, reply with ONLY this JSON and nothing else: {"tool_calls":[{"name":"<tool name>","arguments":{...}}]}',
+    "Otherwise reply with the final answer as plain text.",
+  ].join("\n")
+}
+
 /** Builds the single text Wabi receives from an OpenAI messages array. */
-export function buildTranscript(messages) {
+export function buildTranscript(messages, { tools } = {}) {
   const textOf = (content) => {
     if (typeof content === "string") return content
     if (Array.isArray(content)) {
@@ -179,11 +207,13 @@ export function buildTranscript(messages) {
     return ""
   }
   const list = Array.isArray(messages) ? messages : []
-  if (list.length === 1 && list[0]?.role === "user") {
+  const toolNote = toolInstructions(tools)
+  if (list.length === 1 && list[0]?.role === "user" && !toolNote) {
     const t = textOf(list[0].content).trim()
     if (t) return t
   }
   const parts = []
+  if (toolNote) parts.push(`[System]\n${toolNote}`)
   for (const m of list) {
     if (!m) continue
     const role = m.role === "developer" ? "system" : m.role
@@ -193,7 +223,7 @@ export function buildTranscript(messages) {
       t += (t ? "\n" : "") + `[Assistant tool calls]\n${calls}`
     }
     if (!t) continue
-    const label = role === "system" ? "System" : role === "assistant" ? "Assistant" : role === "tool" ? "Tool" : "User"
+    const label = role === "system" ? "System" : role === "assistant" ? "Assistant" : role === "tool" ? `Tool${m.tool_call_id ? ` ${m.tool_call_id}` : ""}` : "User"
     parts.push(`[${label}]\n${t}`)
   }
   if (!parts.length) return ""
@@ -217,20 +247,24 @@ function textOfBlocks(blocks) {
  * Runs one Wabi turn: creates a private thread, sends `prompt`, waits for the
  * assistant's completed reply, and (best effort) deletes the thread.
  */
-export async function runWabiTurn(session, prompt, { signal, timeoutMs = 300_000, keepThread = false, log = () => {} } = {}) {
+export async function runWabiTurn(session, prompt, { signal, timeoutMs = 300_000, keepThread = false, threadId: reuseThread = "", log = () => {} } = {}) {
   const started = Date.now()
   const deadline = started + timeoutMs
-  const requestId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`
-  const created = await session.json("/api/v1/threads", {
-    method: "POST",
-    signal,
-    body: { title: "Magpie chat", participant_ids: [], request_id: requestId, kind: "private" },
-  })
-  const threadId = created?.thread?.id || created?.state?.thread_id
+  let threadId = reuseThread
+  if (!threadId) {
+    const requestId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`
+    const created = await session.json("/api/v1/threads", {
+      method: "POST",
+      signal,
+      body: { title: "Magpie chat", participant_ids: [], request_id: requestId, kind: "private" },
+    })
+    threadId = created?.thread?.id || created?.state?.thread_id
+  }
   if (!threadId) throw new Error("Wabi did not return a thread id")
+  const keep = keepThread || Boolean(reuseThread)
   let cleaned = false
   const cleanup = async () => {
-    if (cleaned || keepThread) return
+    if (cleaned || keep) return
     cleaned = true
     try {
       const res = await session.api(`/api/v1/threads/${encodeURIComponent(threadId)}`, { method: "DELETE" })
@@ -287,9 +321,67 @@ export async function runWabiTurn(session, prompt, { signal, timeoutMs = 300_000
 
 const idOf = () => `chatcmpl-${globalThis.crypto?.randomUUID?.() ?? Date.now().toString(36)}`
 
-function completionResponse(body, text) {
+/** Pulls an emulated tool-call JSON reply out of Wabi's text, if it is one. */
+export function parseToolCalls(text, tools) {
+  const names = new Set((Array.isArray(tools) ? tools : []).map((t) => t?.function?.name ?? t?.name).filter(Boolean))
+  if (!names.size) return null
+  let s = String(text ?? "").trim()
+  if (!s) return null
+  s = s.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim()
+  const candidates = [s]
+  const obj = s.match(/\{[\s\S]*\}/)
+  if (obj) candidates.push(obj[0])
+  const arr = s.match(/\[[\s\S]*\]/)
+  if (arr) candidates.push(arr[0])
+  for (const c of candidates) {
+    let j
+    try { j = JSON.parse(c) } catch { continue }
+    let calls = null
+    if (Array.isArray(j)) calls = j
+    else if (j && Array.isArray(j.tool_calls)) calls = j.tool_calls
+    else if (j && j.tool_call) calls = Array.isArray(j.tool_call) ? j.tool_call : [j.tool_call]
+    else if (j && typeof j.name === "string" && (j.arguments !== undefined || j.input !== undefined)) calls = [j]
+    if (!calls) continue
+    const out = []
+    for (const call of calls) {
+      const name = call?.name || call?.function?.name
+      if (!name || !names.has(name)) continue
+      let args = call?.arguments ?? call?.input ?? call?.function?.arguments ?? {}
+      if (typeof args === "string") {
+        try { args = JSON.parse(args) } catch { args = { value: args } }
+      }
+      out.push({ name, arguments: JSON.stringify(args ?? {}) })
+    }
+    if (out.length) return out
+  }
+  return null
+}
+
+function completionResponse(body, text, toolCalls = null) {
   const model = typeof body?.model === "string" ? body.model : "wabi"
   const meta = { id: idOf(), created: Math.floor(Date.now() / 1000), model }
+  if (Array.isArray(toolCalls) && toolCalls.length) {
+    const calls = toolCalls.map((c) => ({
+      id: `call_${globalThis.crypto?.randomUUID?.().replaceAll("-", "") ?? Math.random().toString(16).slice(2)}`,
+      type: "function",
+      function: { name: c.name, arguments: c.arguments },
+    }))
+    if (!body?.stream) {
+      return Response.json({
+        ...meta,
+        object: "chat.completion",
+        choices: [{ index: 0, message: { role: "assistant", content: null, tool_calls: calls }, finish_reason: "tool_calls" }],
+      })
+    }
+    const chunk = (delta, finish) =>
+      `data: ${JSON.stringify({ ...meta, object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
+    const deltas = calls
+      .map((c, i) => chunk({ tool_calls: [{ index: i, id: c.id, type: "function", function: c.function }] }, null))
+      .join("")
+    return new Response(`${chunk({ role: "assistant" }, null)}${deltas}${chunk({}, "tool_calls")}data: [DONE]\n\n`, {
+      headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+    })
+  }
   if (!body?.stream) {
     return Response.json({
       ...meta,
@@ -307,6 +399,7 @@ function completionResponse(body, text) {
 
 /** OpenAI-compatible fetch hook for the Wabi provider. */
 export function wabiChatFetch(getAuth, { log = () => {}, timeoutMs = 300_000, keepThreads = false, fetchImpl = globalThis.fetch } = {}) {
+  const threads = new Map() // conversation key -> { threadId, count }
   return async (input, init = {}) => {
     const request = input instanceof Request && init?.body === undefined ? input : new Request(input, init)
     let url
@@ -320,7 +413,31 @@ export function wabiChatFetch(getAuth, { log = () => {}, timeoutMs = 300_000, ke
       return errorResponse(400, `Unknown Wabi model: ${String(body?.model ?? "")}`)
     }
     if (!Array.isArray(body.messages) || !body.messages.length) return errorResponse(400, "messages is required")
-    const prompt = buildTranscript(body.messages)
+    const tools = Array.isArray(body.tools) ? body.tools : []
+    const sessionHeader = request.headers.get("x-magpie-session") || request.headers.get("x-session-id") || ""
+    const prefix = body.messages
+      .slice(0, -1)
+      .map((m) => `${m?.role || ""}:${typeof m?.content === "string" ? m.content : JSON.stringify(m?.content ?? "")}`)
+      .join("\n")
+    const key = sessionHeader || conversationKey(prefix || `${body.messages[0]?.role || ""}:${JSON.stringify(body.messages[0]?.content ?? "")}`)
+    let entry = threads.get(key)
+    if (entry && entry.count > body.messages.length) {
+      threads.delete(key)
+      entry = null
+    }
+    let prompt
+    let threadId = ""
+    if (entry && entry.count <= body.messages.length) {
+      const fresh = body.messages.slice(entry.count).filter((m) => ["user", "tool", "system", "developer"].includes(m?.role))
+      const msgs = fresh.length ? fresh : body.messages.slice(-1)
+      prompt = buildTranscript(msgs, { tools })
+      if (tools.length) {
+        prompt += '\n\n[Instruction]\nContinue the conversation. If you need tools, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]}; otherwise reply with the final answer as plain text.'
+      }
+      threadId = entry.threadId
+    } else {
+      prompt = buildTranscript(body.messages, { tools })
+    }
     if (!prompt.trim()) return errorResponse(400, "messages has no text content")
 
     const auth = await getAuth()
@@ -329,8 +446,27 @@ export function wabiChatFetch(getAuth, { log = () => {}, timeoutMs = 300_000, ke
     }
     const session = new WabiSession(auth, { fetchImpl, log })
     try {
-      const { text } = await runWabiTurn(session, prompt, { signal: request.signal, timeoutMs, keepThread: keepThreads, log })
-      return completionResponse(body, text)
+      const result = await runWabiTurn(session, prompt, {
+        signal: request.signal,
+        timeoutMs,
+        keepThread: true,
+        threadId,
+        log,
+      })
+      threads.set(key, { threadId: result.threadId, count: body.messages.length })
+      if (threads.size > 64) {
+        const oldKey = threads.keys().next().value
+        const old = threads.get(oldKey)
+        threads.delete(oldKey)
+        if (old?.threadId) {
+          try {
+            const res = await session.api(`/api/v1/threads/${encodeURIComponent(old.threadId)}`, { method: "DELETE" })
+            await res.body?.cancel?.().catch(() => {})
+          } catch {}
+        }
+      }
+      const toolCalls = parseToolCalls(result.text, tools)
+      return completionResponse(body, result.text, toolCalls)
     } catch (e) {
       if (e?.name === "AbortError") return errorResponse(499, "Request cancelled")
       log("warn", `wabi: ${e?.message ?? e}`)
