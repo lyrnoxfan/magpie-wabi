@@ -1,0 +1,6 @@
+node_modules/
+*.log
+*.zip
+.env
+.env.*
+firebase_auth.xml

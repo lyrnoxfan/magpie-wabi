@@ -1,0 +1,40 @@
+{
+  "name": "magpie-wabi",
+  "version": "0.1.0",
+  "description": "Wabi (wabi.ai) provider plugin for magpie: use your Wabi subscription as an OpenAI-compatible model",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": {
+    ".": "./opencode2.mjs"
+  },
+  "files": [
+    "opencode.mjs",
+    "opencode2.mjs",
+    "wabi.mjs",
+    "proxy.mjs",
+    "scripts/",
+    "README.md"
+  ],
+  "keywords": [
+    "opencode-plugin",
+    "opencode",
+    "magpie",
+    "wabi"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "proxy": "node proxy.mjs",
+    "test": "node --test test/"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "magpie": {
+    "name": "Wabi",
+    "icon": "https://wabi.ai/web-app-manifest-512x512.png",
+    "summary": {
+      "zh": "用已登录 Wabi 客户端的刷新令牌接入 wabi.ai：把 Wabi 助手作为一个 OpenAI 兼容模型（wabi/wabi）提供给 magpie。",
+      "en": "Signs in with the refresh token from a signed-in Wabi client and serves the Wabi assistant as an OpenAI-compatible model (wabi/wabi) in magpie."
+    }
+  }
+}
